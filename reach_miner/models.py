@@ -1,4 +1,4 @@
-"""Core strongly-typed domain models for ReachMiner-Sniper."""
+"""Core strongly-typed domain models for ReachMiner-Sniper (Delphi Mainnet Evidence Mining)."""
 
 from __future__ import annotations
 
@@ -9,19 +9,31 @@ from typing import Any
 
 @dataclass(frozen=True)
 class DelphiMarket:
-    """Represents an active or historical market on Gensyn Delphi."""
+    """Represents a competition market from https://competition.delphi.fyi/markets.json or SDK."""
 
-    market_id: str
+    market_id: str  # Contract address (0x...)
     question: str
-    category: str  # e.g., "open_source_release", "tech_milestone", "macro_policy", "crypto_protocol"
-    current_probability: float  # Forecaster belief p in (0, 1)
-    resolution_time: datetime  # UTC timestamp
+    category: str
+    current_probability: float  # Current market trading odds (odds.yes) in (0, 1); NOT forecaster belief
+    resolution_time: datetime  # closesAt UTC timestamp
     liquidity_beta_base: float = 100.0
     accumulated_evidence_quality: float = 0.0
     last_evidence_updated_at: datetime | None = None
-    primary_sensor_type: str = "github_release"
+    primary_sensor_type: str = "official_api"
     primary_sensor_target: str = ""
     status: str = "OPEN"
+    evidence_cutoff_at: datetime | None = None  # Authoritative evidenceCutoffAt from markets.json
+    evidence_open: bool = True  # Authoritative evidenceOpen flag from markets.json
+    resolution_criteria: str = ""
+    data_sources: tuple[str, ...] = ()
+    delphi_url: str = ""
+    market_tier: str = "A"
+    wave: int = 1
+    judgement_pot_remaining_usdc: float = 20.0
+    settlement_pot_usdc: float = 30.0
+    entry_can_submit: bool | None = None
+    entry_reason: str | None = None
+    entry_remaining_on_market: int | None = None
 
 
 @dataclass(frozen=True)
@@ -38,11 +50,15 @@ class MarketRankEntry:
     two_stage_ev_usdc: float
     staleness_hours: float
     priority_score: float
+    evidence_cutoff_at_utc: str = ""
+    judgement_pot_remaining_usdc: float = 20.0
+    market_tier: str = "A"
+    wave: int = 1
 
 
 @dataclass(frozen=True)
 class CandidateSignal:
-    """Primary-source signal captured by agent-reach / primary sensor."""
+    """Primary-source signal captured from official APIs / feeds / releases."""
 
     signal_id: str
     market_id: str
@@ -54,13 +70,14 @@ class CandidateSignal:
     raw_source_text: str
     structured_diff_payload: dict[str, Any]
     direction: int  # +1 supports YES outcome, -1 supports NO outcome
-    authority_tier: float  # in [0.0, 1.0], e.g. 0.98 for signed GitHub release / SEC filing
+    authority_tier: float  # in [0.0, 1.0]
     corroborating_sources_count: int = 2
+    criteria_bearing: str = ""
 
 
 @dataclass(frozen=True)
 class AttachmentFile:
-    """Supporting file attached to a Delphi Evidence Mining submission (max 3)."""
+    """Supporting file attached to a Delphi Evidence Mining submission (PNG/JPEG/WebP/PDF/TXT/DOC/DOCX/CSV only)."""
 
     filename: str
     media_type: str
@@ -71,7 +88,7 @@ class AttachmentFile:
 
 @dataclass(frozen=True)
 class CiteCheckReport:
-    """Deterministic character-level verification result."""
+    """Deterministic character-level & boundary-aware quantitative verification result."""
 
     passed: bool
     quote_verified: bool
@@ -84,7 +101,7 @@ class CiteCheckReport:
 
 @dataclass(frozen=True)
 class EvidencePacket:
-    """Formatted objective evidence packet ready for ShadowJudge & Delphi submission."""
+    """Formatted objective evidence packet obeying <=3 total items (note + links + files <= 3)."""
 
     packet_id: str
     market_id: str
@@ -95,11 +112,12 @@ class EvidencePacket:
     fact_fingerprint_sha256: str
     created_at_utc: str
     cite_check: CiteCheckReport
+    total_items: int = 0
 
 
 @dataclass(frozen=True)
 class ShadowJudgeDecision:
-    """Local pre-submission evaluation predicting belief shift and checking gates."""
+    """Local pre-submission evaluation estimating heuristic belief shift against market trading odds."""
 
     allow_fire: bool
     p_before: float
@@ -111,7 +129,29 @@ class ShadowJudgeDecision:
     cite_check_passed: bool
     remaining_bullets_before: int
     recommended_slot: str
+    direction: int = 1
     rejection_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class AccountLimitsState:
+    """Live account limits & standing snapshot returned by GET /v1/limits."""
+
+    submits_per_hour: int = 12
+    submissions_per_market: int = 3
+    submits_left_this_hour: int = 12
+    hour_ends_at_utc: str = ""
+    daily_cap_left_base_units: str = "0"
+    daily_cap_reset_at_utc: str | None = None
+    standing_tier: str = "standard"
+    restricted_reasons: tuple[str, ...] = ()
+    yield_judged_pairs: int = 0
+    yield_value_nats: float = 0.0
+    reputation_settled_pairs: int = 0
+    reputation_value_nats: float = 0.0
+    strikes_in_window: int = 0
+    strikes_block_at: int = 5
+    duplicate_refunds_24h: int = 0
 
 
 @dataclass(frozen=True)
@@ -133,18 +173,18 @@ class QualificationStatus:
 
 @dataclass(frozen=True)
 class JudgedSubmissionRecord:
-    """Persisted record of a submitted evidence packet and Delphi verdict."""
+    """Persisted record of a dry-run verified packet or live Delphi Mainnet submission."""
 
     submission_id: str
     packet_id: str
     market_id: str
     wallet_address: str
-    bullet_slot: int  # 1, 2, or 3
+    bullet_slot: int
     submitted_at_utc: str
     p_before: float
     shadow_p_after: float
     official_p_after: float
-    verdict: str  # "ACCEPTED" | "REJECTED" | "PENDING"
+    verdict: str  # "DRY_RUN_READY" | "QUEUED" | "JUDGING" | "ACCEPTED" | "REJECTED" | "DUPLICATE" | "FAILED"
     verdict_rationale: str
     stage1_reward_usdc: float
     stage2_settlement_usdc: float
@@ -153,3 +193,7 @@ class JudgedSubmissionRecord:
     fact_fingerprint_sha256: str
     explanatory_note: str = ""
     attachments_meta: list[dict[str, Any]] = field(default_factory=list)
+    direction: int = 1
+    execution_mode: str = "dry_run"  # "live_mainnet" | "dry_run"
+    total_items: int = 3
+    request_id: str = ""

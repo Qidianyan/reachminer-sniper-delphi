@@ -10,7 +10,7 @@
     "test": "npm run build && node --test dist/test/*.test.js"
   },
   "dependencies": {
-    "@gensyn-ai/gensyn-delphi-sdk": "^2.1.0",
+    "@gensyn-ai/gensyn-delphi-sdk": "^2.6.1",
     "viem": "^2.21.0"
   },
   "devDependencies": {

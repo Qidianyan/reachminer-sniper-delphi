@@ -40,7 +40,7 @@ WIDTH = 1920
 HEIGHT = 1080
 VOICE = "en-US-AndrewNeural"
 VOICE_RATE = "+8%"
-AUDIT_WALLET = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+AUDIT_WALLET = os.environ.get("DELPHI_PROFILE_WALLET") or os.environ.get("DELPHI_WALLET_ADDRESS") or ""
 OUTPUT_VIDEO = PROJECT_ROOT / "materials" / "video" / "ReachMiner_Sniper_Delphi_S+_Demo.mp4"
 
 

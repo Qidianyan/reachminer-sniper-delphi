@@ -1,9 +1,8 @@
-"""Unit tests for EvidencePackager: anti-judge-inducement regex & <=3 clean attachments."""
+"""Unit tests for EvidencePackager: <=3 total items, whitelist file types, UTC conversion & anti-inducement."""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-import json
+from datetime import datetime, timedelta, timezone
 import pytest
 
 from reach_miner.evidence_packager import (
@@ -11,25 +10,33 @@ from reach_miner.evidence_packager import (
     JudgeInducementViolationError,
 )
 from reach_miner.models import AttachmentFile, CandidateSignal
+from reach_miner.wallet_guard import derive_dry_run_ephemeral_address
 
-VALID_WALLET = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+TEST_WALLET = derive_dry_run_ephemeral_address("evidence-packager-unit")
 
 
-def _sample_signal(fact_override: str | None = None) -> CandidateSignal:
+def _sample_signal(
+    fact_override: str | None = None,
+    observed_at: datetime | None = None,
+) -> CandidateSignal:
     return CandidateSignal(
         signal_id="sig_unit_1",
-        market_id="mkt_unit_1",
-        observed_at_utc=datetime(2026, 11, 25, 10, 0, 0, tzinfo=timezone.utc),
-        authoritative_entity="Astral Maintainers (astral-sh/uv)",
+        market_id="0x921e3935a1111111111111111111111111111111",
+        observed_at_utc=observed_at or datetime(2026, 11, 25, 10, 0, 0, tzinfo=timezone.utc),
+        authoritative_entity="Oven-sh Maintainers (oven-sh/bun)",
         quantitative_fact=fact_override
-        or "Published release 0.9.5 with 14 prebuilt binaries on 2026-11-25",
-        verbatim_quote="Release 0.9.5 published with 14 prebuilt binaries on 2026-11-25.",
-        source_urls=("https://github.com/astral-sh/uv/releases/tag/0.9.5",),
-        raw_source_text="Changelog: Release 0.9.5 published with 14 prebuilt binaries on 2026-11-25.",
-        structured_diff_payload={"tag": "0.9.5", "binaries": 14},
+        or "Published official release bun-v1.4.5 with 14 assets on 2026-11-25",
+        verbatim_quote="Release bun-v1.4.5 published with 14 assets on 2026-11-25.",
+        source_urls=(
+            "https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5",
+            "https://api.github.com/repos/oven-sh/bun/releases/latest",
+        ),
+        raw_source_text="Changelog: Release bun-v1.4.5 published with 14 assets on 2026-11-25.",
+        structured_diff_payload={"tag": "bun-v1.4.5", "assets": 14},
         direction=1,
         authority_tier=0.96,
         corroborating_sources_count=2,
+        criteria_bearing="Directly matches GitHub release tag criterion.",
     )
 
 
@@ -47,30 +54,51 @@ def test_blocks_judge_inducement_and_prompt_injection(malicious_fact: str) -> No
     packager = EvidencePackager()
     bad_sig = _sample_signal(fact_override=malicious_fact)
     with pytest.raises(JudgeInducementViolationError):
-        packager.package(bad_sig, wallet_address=VALID_WALLET)
+        packager.package(bad_sig, wallet_address=TEST_WALLET)
 
 
-def test_packages_objective_note_and_three_verifiable_attachments() -> None:
+def test_converts_non_utc_timezone_to_canonical_z() -> None:
+    # 2026-12-01T08:30:00+08:00 MUST convert to 2026-12-01T00:30:00Z (not 08:30:00Z!)
+    bjt_tz = timezone(timedelta(hours=8))
+    sig = _sample_signal(observed_at=datetime(2026, 12, 1, 8, 30, 0, tzinfo=bjt_tz))
     packager = EvidencePackager()
-    pkt = packager.package(_sample_signal(), wallet_address=VALID_WALLET)
+    pkt = packager.package(sig, wallet_address=TEST_WALLET)
+    assert pkt.explanatory_note.startswith("[2026-12-01T00:30:00Z]")
+    assert pkt.created_at_utc == "2026-12-01T00:30:00Z"
 
-    assert pkt.cite_check.passed is True
-    assert pkt.explanatory_note.startswith("[2026-11-25T10:00:00Z] [Astral Maintainers (astral-sh/uv)]")
-    assert 'Verbatim Primary Excerpt: "Release 0.9.5 published' in pkt.explanatory_note
-    assert len(pkt.attachments) == 3
 
-    filenames = [a.filename for a in pkt.attachments]
-    assert filenames == [
-        "01_primary_source_snapshot.md",
-        "02_structured_diff_extract.json",
-        "03_sha256_provenance_manifest.json",
-    ]
+def test_enforces_three_total_items_and_allowed_file_whitelist() -> None:
+    packager_txt = EvidencePackager(attachment_format="txt")
+    pkt_txt = packager_txt.package(_sample_signal(), wallet_address=TEST_WALLET)
 
-    manifest = json.loads(pkt.attachments[2].content_text)
-    assert manifest["submitter_wallet_eip55"] == VALID_WALLET
-    assert manifest["cite_check"]["passed"] is True
+    assert pkt_txt.cite_check.passed is True
+    assert pkt_txt.total_items == 3
+    assert len(pkt_txt.source_links) == 1
+    assert len(pkt_txt.attachments) == 1
+    assert pkt_txt.attachments[0].filename == "01_primary_source_verification.txt"
+    assert pkt_txt.attachments[0].media_type == "text/plain"
+    # Secondary source URL is preserved inside the txt verification attachment
+    assert "api.github.com/repos/oven-sh/bun/releases/latest" in pkt_txt.attachments[0].content_text
 
-    # Verify >3 attachment budget guard
-    extra = AttachmentFile("04_extra.txt", "text/plain", "extra", "0" * 64, 5)
-    with pytest.raises(ValueError, match="at most 3 supporting files"):
-        packager.validate_attachment_budget((*pkt.attachments, extra))
+    packager_csv = EvidencePackager(attachment_format="csv")
+    pkt_csv = packager_csv.package(_sample_signal(), wallet_address=TEST_WALLET)
+    assert pkt_csv.total_items == 3
+    assert pkt_csv.attachments[0].filename == "01_evidence_verification.csv"
+    assert pkt_csv.attachments[0].media_type == "text/csv"
+
+    # Reject >3 total items (1 note + 2 links + 1 txt = 4 items)
+    with pytest.raises(ValueError, match="at most 3 total items"):
+        packager_txt.validate_submission_bundle(
+            note=pkt_txt.explanatory_note,
+            source_links=("https://example.org/a", "https://example.org/b"),
+            attachments=pkt_txt.attachments,
+        )
+
+    # Reject .md and .json attachments per OpenAPI whitelist
+    bad_md = AttachmentFile("01_snapshot.md", "text/markdown", "# md", "0" * 64, 4)
+    with pytest.raises(ValueError, match="Unsupported attachment extension"):
+        packager_txt.validate_attachment_budget((bad_md,))
+
+    bad_json = AttachmentFile("02_diff.json", "application/json", "{}", "0" * 64, 2)
+    with pytest.raises(ValueError, match="Unsupported attachment extension"):
+        packager_txt.validate_attachment_budget((bad_json,))

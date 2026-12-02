@@ -35,37 +35,42 @@
       const resp = await fetch("/api/dashboard", { cache: "no-store" });
       if (resp.ok) {
         const liveData = await resp.json();
-        document.getElementById("ledger-source-text").textContent =
-          "LIVE SQLITE API CONNECTED";
-        return liveData;
+        return { data: liveData, viaApi: true };
       }
     } catch (_err) {
       // Fallback seamlessly to SQLite-exported snapshot when opened via file://
     }
     if (window.__REACHMINER_LEDGER_SNAPSHOT__) {
-      document.getElementById("ledger-source-text").textContent =
-        "SQLITE SNAPSHOT VERIFIED";
-      return window.__REACHMINER_LEDGER_SNAPSHOT__;
+      return { data: window.__REACHMINER_LEDGER_SNAPSHOT__, viaApi: false };
     }
     throw new Error("No ledger data available");
   }
 
-  function renderTopKpis(data) {
+  function renderTopKpis(data, viaApi) {
     const wg = data.wallet_guard || {};
     const qual = data.qualification || {};
     const totals = data.totals || {};
-    const subs = data.submissions || [];
+    const limits = data.account_limits || {};
+    const statusMode = data.telemetry_status || "LIVE_MAINNET_DRY_RUN_VERIFIED";
+
+    const connText = document.getElementById("ledger-source-text");
+    connText.textContent =
+      statusMode === "LIVE_SUBMITTED_TELEMETRY"
+        ? (viaApi ? "LIVE MAINNET TELEMETRY (API)" : "LIVE MAINNET TELEMETRY (SNAPSHOT)")
+        : "LIVE MAINNET DRY-RUN VERIFIED (PRE-SUBMISSION)";
 
     const lockEl = document.getElementById("wallet-lock-badge");
+    const cfgLabel = wg.is_live_configured ? "PROFILE LOCKED" : "DRY-RUN LOCAL (AWAITING DELPHI_PROFILE_WALLET)";
+    const extSuffix = wg.separate_external_signer && wg.external_wallet
+      ? " | EXT EOA: " + shortAddr(wg.external_wallet)
+      : "";
     lockEl.textContent =
-      "SINGLE-WALLET LOCK: " +
-      shortAddr(wg.canonical_wallet) +
-      " (3-WAY EIP-55 MATCH)";
+      cfgLabel + ": " + shortAddr(wg.canonical_wallet) + extSuffix;
 
     const mCount = qual.distinct_judged_markets || 0;
     const sCount = qual.total_judged_submissions || 0;
     document.getElementById("kpi-qualification").textContent =
-      sCount + " Judged / " + mCount + " Mkts";
+      sCount + " Live / " + mCount + " Mkts";
 
     const pct = Math.min(
       100,
@@ -76,43 +81,60 @@
     );
     document.getElementById("kpi-qual-bar").style.width = pct + "%";
     document.getElementById("kpi-qual-sub").textContent = qual.is_qualified
-      ? "QUALIFIED FOR DORAHACKS PRIZE POOL (>=" +
-        qual.min_markets_required +
-        " Mkts, >=" +
-        qual.min_judged_required +
-        " Judged)"
-      : "Progress toward minimum threshold";
+      ? "QUALIFIED FOR DORAHACKS PRIZE POOL (>=3 Mkts, >=10 Judged)"
+      : "Dry-Run Ready: " +
+        (qual.dry_run_ready_packets || 0) +
+        " packets across " +
+        (qual.dry_run_ready_markets || 0) +
+        " real open markets (Awaiting API Key)";
 
     document.getElementById("kpi-total-usdc").textContent =
       "$" + Number(totals.combined_usdc || 0).toFixed(2) + " USDC";
     document.getElementById("kpi-usdc-breakdown").textContent =
-      "Stage-1: $" +
+      "Live Stage-1: $" +
       Number(totals.stage1_reward_usdc || 0).toFixed(2) +
-      " + Stage-2 Settlement: $" +
+      " + Settlement: $" +
       Number(totals.stage2_settlement_usdc || 0).toFixed(2);
 
-    const accepted = subs.filter((s) => s.verdict === "ACCEPTED").length;
-    const rate = subs.length > 0 ? ((accepted / subs.length) * 100).toFixed(1) : "0.0";
-    document.getElementById("kpi-acceptance-rate").textContent = rate + "% ACCEPTED";
+    const liveSubs = Number(totals.live_submitted_count || 0);
+    const dryReady = Number(totals.dry_run_ready_count || 0);
+    document.getElementById("kpi-acceptance-rate").textContent =
+      liveSubs > 0 ? liveSubs + " LIVE" : dryReady + " DRY-RUN READY";
     document.getElementById("kpi-blocked-sub").textContent =
       (totals.blocked_bad_shots || 0) +
-      " Wasteful/Invalid Shots Blocked Pre-Flight";
+      " Invalid/Duplicate/Netting Shots Blocked";
+
+    const tier = String(limits.standing_tier || "standard").toUpperCase();
+    const perMkt = limits.submissions_per_market ?? 3;
+    document.getElementById("kpi-standing-tier").textContent =
+      tier + " (" + perMkt + "/Mkt)";
+    document.getElementById("kpi-standing-sub").textContent =
+      "Hourly Left: " +
+      (limits.submits_left_this_hour ?? 12) +
+      "/" +
+      (limits.submits_per_hour ?? 12) +
+      " | 24h Dup Refunds: " +
+      (limits.duplicate_refunds_24h ?? 0) +
+      "/10";
   }
 
-  function renderMagazineHtml(bulletsUsed, maxBullets, eligible) {
+  function renderMagazineHtml(bulletsUsed, maxBullets, eligible, lockedDir) {
     const slots = [];
-    for (let i = 1; i <= maxBullets; i++) {
+    const cap = Math.max(1, maxBullets || 3);
+    for (let i = 1; i <= cap; i++) {
       if (!eligible) {
         slots.push('<span class="bullet-slot locked">LOCK</span>');
       } else if (i <= bulletsUsed) {
-        slots.push('<span class="bullet-slot fired">#' + i + " HIT</span>");
+        slots.push('<span class="bullet-slot fired">#' + i + " PKT</span>");
       } else {
         slots.push('<span class="bullet-slot armed">#' + i + " RDY</span>");
       }
     }
-    const rem = Math.max(0, maxBullets - bulletsUsed);
+    const rem = Math.max(0, cap - bulletsUsed);
+    const dirLabel =
+      lockedDir === 1 ? " | Side: YES" : lockedDir === -1 ? " | Side: NO" : "";
     const caption = eligible
-      ? rem + "/" + maxBullets + " Bullets Remaining"
+      ? rem + "/" + cap + " Slots Free" + dirLabel
       : "0 Allocated (Filtered)";
     return (
       '<div class="magazine-box">' +
@@ -130,23 +152,12 @@
     const container = document.getElementById("market-list-container");
     const quotaMap = new Map();
     (data.markets || []).forEach((m) => quotaMap.set(m.market_id, m));
+    const defaultCap = (data.account_limits && data.account_limits.submissions_per_market) || 3;
 
     const rankings =
       data.market_rankings && data.market_rankings.length > 0
         ? data.market_rankings
-        : (data.markets || []).map((m) => ({
-            market_id: m.market_id,
-            question: m.question,
-            category: m.category,
-            prior_p: m.current_probability,
-            resolution_time_utc: m.resolution_time_utc,
-            eligible: true,
-            rejection_reason: null,
-            shannon_entropy_bits: 0.98,
-            in_entropy_sweet_spot:
-              m.current_probability >= 0.3 && m.current_probability <= 0.7,
-            priority_score: 10.0,
-          }));
+        : [];
 
     const filtered = rankings.filter((r) => {
       if (activeMarketFilter === "eligible") return r.eligible;
@@ -158,6 +169,8 @@
       .map((entry) => {
         const qState = quotaMap.get(entry.market_id);
         const used = qState ? qState.bullets_used : 0;
+        const cap = qState ? qState.max_bullets : defaultCap;
+        const lockedDir = qState ? qState.locked_direction : null;
         const currP = qState ? qState.current_probability : entry.prior_p;
         const sweetBadge = entry.in_entropy_sweet_spot
           ? '<span class="meta-tag meta-sweet">SWEET SPOT H=' +
@@ -184,24 +197,22 @@
           "</div>" +
           '<div class="market-meta">' +
           '<span class="meta-tag">' +
-          escapeHtml(entry.market_id) +
+          escapeHtml(shortAddr(entry.market_id)) +
           "</span>" +
           '<span class="meta-tag">' +
           escapeHtml(entry.category) +
           "</span>" +
-          '<span class="meta-tag">Settles: ' +
-          escapeHtml(entry.resolution_time_utc) +
+          '<span class="meta-tag">Cutoff: ' +
+          escapeHtml(entry.evidence_cutoff_at_utc || entry.resolution_time_utc) +
           "</span>" +
-          '<span class="meta-tag">p: ' +
-          (Number(entry.prior_p) * 100).toFixed(1) +
-          "% -> " +
+          '<span class="meta-tag">Odds YES: ' +
           (Number(currP) * 100).toFixed(1) +
           "%</span>" +
           sweetBadge +
           statusTag +
           "</div>" +
           "</div>" +
-          renderMagazineHtml(used, 3, entry.eligible) +
+          renderMagazineHtml(used, cap, entry.eligible, lockedDir) +
           "</div>"
         );
       })
@@ -254,10 +265,11 @@
       )
       .join(" ");
 
-    const sweetX1 = xOfP(0.3);
-    const sweetX2 = xOfP(0.7);
+    const sweetX1 = xOfP(0.2);
+    const sweetX2 = xOfP(0.8);
 
     const activeDots = (data.markets || [])
+      .slice(0, 20)
       .map((m) => {
         const cx = xOfP(Math.min(Math.max(m.current_probability, 0.05), 0.95));
         const h =
@@ -271,11 +283,11 @@
           cx.toFixed(1) +
           '" cy="' +
           cy.toFixed(1) +
-          '" r="5" fill="' +
+          '" r="4.5" fill="' +
           PALETTE.signalGreen +
           '" stroke="' +
           PALETTE.inkBlack +
-          '" stroke-width="1.5" />'
+          '" stroke-width="1.3" />'
         );
       })
       .join("");
@@ -347,7 +359,7 @@
       (padT + 14) +
       '" text-anchor="middle" fill="' +
       PALETTE.amberBright +
-      '" font-size="10" font-family="monospace">SNIPER SWEET SPOT (0.30 &lt;= p &lt;= 0.70)</text>' +
+      '" font-size="10" font-family="monospace">SWEET SPOT (20% - 80% ODDS)</text>' +
       '<text x="' +
       xOfP(0.05).toFixed(1) +
       '" y="' +
@@ -375,10 +387,14 @@
   function renderEvidencePackets(data) {
     const subs = data.submissions || [];
     const container = document.getElementById("packet-list-container");
+    if (subs.length === 0) {
+      container.innerHTML =
+        '<div class="blocked-item">No packets recorded yet. Run PYTHONPATH=code python3 -m reach_miner to probe live markets.</div>';
+      return;
+    }
     container.innerHTML = subs
       .map((sub) => {
-        const shiftPct = ((sub.official_p_after - sub.p_before) * 100).toFixed(1);
-        const shiftSign = sub.official_p_after >= sub.p_before ? "+" : "";
+        const sideLabel = Number(sub.direction) >= 0 ? "YES" : "NO";
         const attHtml = (sub.attachments || [])
           .map(
             (a) =>
@@ -391,6 +407,7 @@
               "B)</span>"
           )
           .join("");
+        const modeTag = sub.execution_mode === "live_mainnet" ? "LIVE" : "DRY-RUN";
 
         return (
           '<article class="packet-card">' +
@@ -398,22 +415,25 @@
           "<div>" +
           '<span class="pill-badge pill-green">' +
           escapeHtml(sub.verdict) +
-          " · BULLET " +
+          " · " +
+          modeTag +
+          " · SLOT " +
           sub.bullet_slot +
-          "/3</span> " +
-          '<span class="meta-tag">' +
-          escapeHtml(sub.market_id) +
           "</span> " +
-          '<span class="meta-tag">Δp: ' +
-          shiftSign +
-          shiftPct +
-          "% (" +
+          '<span class="meta-tag">' +
+          escapeHtml(shortAddr(sub.market_id)) +
+          "</span> " +
+          '<span class="meta-tag">Items: ' +
+          (sub.total_items || 3) +
+          "/3 · Side: " +
+          sideLabel +
+          " · Odds: " +
           (sub.p_before * 100).toFixed(1) +
-          "% -> " +
-          (sub.official_p_after * 100).toFixed(1) +
+          "% (Est: " +
+          (sub.shadow_p_after * 100).toFixed(1) +
           "%)</span>" +
           "</div>" +
-          '<div class="pill-badge pill-amber">+$' +
+          '<div class="pill-badge pill-amber">$' +
           (sub.stage1_reward_usdc + sub.stage2_settlement_usdc).toFixed(2) +
           " USDC · " +
           sub.api_latency_ms +
@@ -434,6 +454,11 @@
   function renderBlockedAttempts(data) {
     const blocked = data.blocked_attempts || [];
     const container = document.getElementById("blocked-list-container");
+    if (blocked.length === 0) {
+      container.innerHTML =
+        '<div class="blocked-item">0 wasteful or invalid attempts encountered in this live dry-run cycle. Guardrails active (CiteCheck boundary, Yes/No netting, standing quota, anti-inducement).</div>';
+      return;
+    }
     container.innerHTML = blocked
       .map(
         (b) =>
@@ -441,7 +466,7 @@
           "<div><strong>" +
           escapeHtml(b.signal_id) +
           "</strong> · " +
-          escapeHtml(b.market_id) +
+          escapeHtml(shortAddr(b.market_id)) +
           " · " +
           escapeHtml(b.attempted_at_utc) +
           "</div>" +
@@ -469,8 +494,9 @@
 
   async function init() {
     bindFilterTabs();
-    currentSnapshot = await loadDashboardData();
-    renderTopKpis(currentSnapshot);
+    const res = await loadDashboardData();
+    currentSnapshot = res.data;
+    renderTopKpis(currentSnapshot, res.viaApi);
     renderMarketFunnel(currentSnapshot);
     renderLmsrSvgChart(currentSnapshot);
     renderEvidencePackets(currentSnapshot);

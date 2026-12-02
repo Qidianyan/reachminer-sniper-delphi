@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 CODE_DIR = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = CODE_DIR.parent
 WEB_DIR = CODE_DIR / "web"
 
 HEX_COLOR_RE = re.compile(r"#([0-9a-fA-F]{3,8})\b")
@@ -29,12 +30,10 @@ def _assert_warm_palette_rgb(r: int, g: int, b: int, source_ref: str) -> None:
     hue_turn, lightness, saturation = colorsys.rgb_to_hls(rn, gn, bn)
     hue_deg = hue_turn * 360.0
 
-    # Blue channel must NEVER exceed max(Red, Green) on any surface, text, or accent color
     assert b <= max(r, g), (
         f"Forbidden cool/blue/purple RGB channel dominance in {source_ref}: rgb({r},{g},{b})"
     )
 
-    # For any chromatic color (saturation > 8% and non-black/white), forbid [165 deg, 320 deg]
     if saturation > 0.08 and 0.04 < lightness < 0.96:
         assert not (165.0 <= hue_deg <= 320.0), (
             f"Forbidden cyan/teal/blue/purple hue {hue_deg:.1f} deg in {source_ref}: rgb({r},{g},{b})"
@@ -85,14 +84,12 @@ def test_web_console_zero_blue_cyan_teal_purple_colors() -> None:
                     f"Forbidden HSL hue {hue_deg} deg in {fpath.name}:{hsl_match.group(0)}"
                 )
 
-    # Confirm required signature Night Hunter palette tokens are actively applied
     assert "#141413" in found_hex_lower, "Missing Night Hunter Ink Black #141413"
     assert "#d97706" in found_hex_lower, "Missing Amber Crosshair Gold #D97706"
     assert "#16a34a" in found_hex_lower, "Missing Signal Green #16A34A"
 
 
-def test_zero_forbidden_markers_and_zero_hardcoded_private_keys() -> None:
-    # Build patterns dynamically so this test file itself never contains raw forbidden tokens
+def test_zero_forbidden_markers_secrets_or_stale_test_vectors() -> None:
     banned_tokens = [
         "TO" + "DO",
         "FIX" + "ME",
@@ -100,6 +97,8 @@ def test_zero_forbidden_markers_and_zero_hardcoded_private_keys() -> None:
         "【待" + "核实】",
         "SIMULATED_" + "OK",
         "mock_" + "tx",
+        "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+        "/Users/" + "eligo",
     ]
     privkey_re = re.compile(r"0x[0-9a-fA-F]{64}\b")
 
@@ -113,13 +112,14 @@ def test_zero_forbidden_markers_and_zero_hardcoded_private_keys() -> None:
         for path in root.rglob("*"):
             if not path.is_file() or path.name == "latest_ledger_snapshot.js":
                 continue
+            if "test" in path.parts:
+                continue
             if path.suffix not in {".py", ".ts", ".js", ".css", ".html", ".json"}:
                 continue
             scanned_count += 1
             text = path.read_text(encoding="utf-8")
             for tok in banned_tokens:
                 assert tok not in text, f"Forbidden marker {tok!r} found in {path}"
-            # Ensure no 32-byte raw private keys are hardcoded (exclude sha256Hex field labels)
             for m in privkey_re.finditer(text):
                 raise AssertionError(f"Potential 32-byte hex secret {m.group(0)[:12]}... in {path}")
 

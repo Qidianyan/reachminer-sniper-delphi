@@ -1,4 +1,4 @@
-"""MarketSelector: Actuarial Market Funnel based on arXiv:2606.07434 (Evidence Markets)."""
+"""MarketSelector: Actuarial Market Funnel for Live competition.delphi.fyi/markets.json (arXiv:2606.07434)."""
 
 from __future__ import annotations
 
@@ -9,19 +9,29 @@ from typing import Iterable
 
 from .models import DelphiMarket, MarketRankEntry
 
-DEFAULT_RESOLUTION_CUTOFF_UTC = datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc)
-
-# Primary sensor verifiability weights: machine-verifiable primary sources beat media aggregators
+# Authoritative evidence eligibility comes from each market's evidenceOpen & evidenceCutoffAt fields.
+# Primary sensor verifiability weights prioritize machine-verifiable primary records over aggregators.
 SENSOR_VERIFIABILITY_WEIGHTS: dict[str, float] = {
     "github_release": 1.25,
+    "official_api": 1.24,
+    "official_statistics_feed": 1.22,
+    "hydrology_weather_api": 1.20,
+    "standards_tracker": 1.20,
     "regulatory_filing": 1.22,
     "onchain_governance": 1.20,
-    "official_benchmark_json": 1.18,
-    "livestream_transcript": 1.12,
-    "general_web": 0.75,
+    "parliament_api": 1.15,
+    "general_web": 0.80,
 }
 
 CATEGORY_LONG_TAIL_WEIGHTS: dict[str, float] = {
+    "releases_standards": 1.24,
+    "official_statistics": 1.22,
+    "local_language": 1.20,
+    "weather_energy_crops": 1.18,
+    "cities_local": 1.16,
+    "niche_communities": 1.15,
+    "votes_government": 1.12,
+    "controls": 1.05,
     "open_source_release": 1.20,
     "ai_model_benchmark": 1.18,
     "crypto_protocol": 1.15,
@@ -29,6 +39,10 @@ CATEGORY_LONG_TAIL_WEIGHTS: dict[str, float] = {
     "tech_milestone": 1.15,
     "general": 0.90,
 }
+
+
+def _to_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
 def shannon_entropy_bits(probability: float) -> float:
@@ -68,11 +82,11 @@ def lmsr_sequential_payoff(
 
 @dataclass(frozen=True)
 class MarketSelectionConfig:
-    """Configuration for filtering and ranking Delphi markets."""
+    """Configuration for filtering and ranking live competition Delphi markets."""
 
-    resolution_cutoff_utc: datetime = DEFAULT_RESOLUTION_CUTOFF_UTC
-    sweet_spot_min_p: float = 0.30
-    sweet_spot_max_p: float = 0.70
+    resolution_cutoff_utc: datetime | None = None
+    sweet_spot_min_p: float = 0.20
+    sweet_spot_max_p: float = 0.80
     min_actionable_p: float = 0.05
     max_actionable_p: float = 0.95
     reference_belief_shift: float = 0.15
@@ -80,22 +94,38 @@ class MarketSelectionConfig:
 
 
 class MarketSelector:
-    """Filters markets by settlement deadline <= 2026-12-10T00:00:00Z and ranks by LMSR entropy EV."""
+    """Filters markets by authoritative evidenceOpen / evidenceCutoffAt and ranks by entropy & pot."""
 
     def __init__(self, config: MarketSelectionConfig | None = None) -> None:
         self.config = config or MarketSelectionConfig()
 
     def evaluate_market(self, market: DelphiMarket, as_of_utc: datetime) -> MarketRankEntry:
-        """Evaluate a single market's eligibility, LMSR entropy, and expected two-stage value."""
-        if as_of_utc.tzinfo is None:
-            as_of_utc = as_of_utc.replace(tzinfo=timezone.utc)
-        res_utc = (
-            market.resolution_time
-            if market.resolution_time.tzinfo is not None
-            else market.resolution_time.replace(tzinfo=timezone.utc)
-        )
+        """Evaluate a single market's eligibility, entropy, and heuristic EV under market odds."""
+        as_of = _to_utc(as_of_utc)
+        res_utc = _to_utc(market.resolution_time)
+        cutoff_utc = _to_utc(market.evidence_cutoff_at) if market.evidence_cutoff_at else res_utc
+        cutoff_str = cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        p = market.current_probability
+        p_raw = market.current_probability
+        if not isinstance(p_raw, (int, float)) or isinstance(p_raw, bool) or not math.isfinite(p_raw) or not (0.0 < p_raw < 1.0):
+            return MarketRankEntry(
+                market=market,
+                eligible=False,
+                rejection_reason=f"INVALID_MARKET_ODDS:{p_raw}",
+                shannon_entropy_bits=0.0,
+                in_entropy_sweet_spot=False,
+                dynamic_beta=round(market.liquidity_beta_base, 4),
+                expected_kl_gain=0.0,
+                two_stage_ev_usdc=0.0,
+                staleness_hours=0.0,
+                priority_score=0.0,
+                evidence_cutoff_at_utc=cutoff_str,
+                judgement_pot_remaining_usdc=round(market.judgement_pot_remaining_usdc, 2),
+                market_tier=market.market_tier,
+                wave=market.wave,
+            )
+
+        p = float(p_raw)
         entropy = shannon_entropy_bits(p)
         in_sweet_spot = self.config.sweet_spot_min_p <= p <= self.config.sweet_spot_max_p
         beta_dyn = dynamic_liquidity_beta(
@@ -104,7 +134,6 @@ class MarketSelector:
             gamma=self.config.gamma_liquidity,
         )
 
-        # Estimate symmetric expected KL gain for a high-conviction primary signal shifting |Δp|
         shift = self.config.reference_belief_shift
         p_up = min(0.99, p + shift)
         p_down = max(0.01, p - shift)
@@ -113,38 +142,39 @@ class MarketSelector:
         )
 
         if market.last_evidence_updated_at is not None:
-            last_upd = (
-                market.last_evidence_updated_at
-                if market.last_evidence_updated_at.tzinfo is not None
-                else market.last_evidence_updated_at.replace(tzinfo=timezone.utc)
-            )
-            staleness_hours = max(0.0, (as_of_utc - last_upd).total_seconds() / 3600.0)
+            last_upd = _to_utc(market.last_evidence_updated_at)
+            staleness_hours = max(0.0, (as_of - last_upd).total_seconds() / 3600.0)
         else:
             staleness_hours = 48.0
 
-        # Eligibility checks
         rejection_reason: str | None = None
         if market.status.upper() != "OPEN":
             rejection_reason = f"MARKET_NOT_OPEN:{market.status}"
-        elif res_utc <= as_of_utc:
-            rejection_reason = "MARKET_ALREADY_EXPIRED"
-        elif res_utc > self.config.resolution_cutoff_utc:
-            rejection_reason = (
-                f"RESOLUTION_AFTER_CUTOFF:{res_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-                f">{self.config.resolution_cutoff_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-            )
+        elif not market.evidence_open:
+            rejection_reason = "EVIDENCE_CLOSED_ON_MARKET"
+        elif market.entry_can_submit is False:
+            rejection_reason = f"ENTRY_STATE_DENIED:{market.entry_reason or 'blocked'}"
+        elif cutoff_utc <= as_of:
+            rejection_reason = f"EVIDENCE_CUTOFF_PASSED:{cutoff_str}"
+        elif self.config.resolution_cutoff_utc is not None and res_utc > _to_utc(self.config.resolution_cutoff_utc):
+            cfg_str = _to_utc(self.config.resolution_cutoff_utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rejection_reason = f"RESOLUTION_AFTER_CUTOFF:{res_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}>{cfg_str}"
         elif not (self.config.min_actionable_p <= p <= self.config.max_actionable_p):
             rejection_reason = f"EXTREME_CERTAINTY_LOW_MARGINAL_GAIN:p={p:.3f}"
 
         eligible = rejection_reason is None
-        days_to_res = max(0.25, (res_utc - as_of_utc).total_seconds() / 86400.0)
-        settlement_velocity_bonus = 1.0 + min(0.35, 3.0 / (days_to_res + 2.0))
+        days_to_cutoff = max(0.15, (cutoff_utc - as_of).total_seconds() / 86400.0)
+        settlement_velocity_bonus = 1.0 + min(0.35, 3.0 / (days_to_cutoff + 2.0))
         staleness_multiplier = 1.0 + min(0.40, math.log1p(staleness_hours) / 10.0)
-        sensor_weight = SENSOR_VERIFIABILITY_WEIGHTS.get(market.primary_sensor_type, 0.85)
+        sensor_weight = SENSOR_VERIFIABILITY_WEIGHTS.get(market.primary_sensor_type, 0.90)
         category_weight = CATEGORY_LONG_TAIL_WEIGHTS.get(market.category, 0.95)
         sweet_spot_multiplier = 1.45 if in_sweet_spot else 0.75
+        pot_multiplier = (
+            0.35
+            if market.judgement_pot_remaining_usdc <= 0.0
+            else (0.70 + 0.30 * min(1.0, market.judgement_pot_remaining_usdc / 20.0))
+        )
 
-        # Stage 1 immediate shift EV + Stage 2 REE terminal settlement EV
         two_stage_ev = beta_dyn * expected_kl * settlement_velocity_bonus
         priority_score = (
             two_stage_ev
@@ -153,6 +183,7 @@ class MarketSelector:
             * staleness_multiplier
             * sensor_weight
             * category_weight
+            * pot_multiplier
             if eligible
             else 0.0
         )
@@ -168,6 +199,10 @@ class MarketSelector:
             two_stage_ev_usdc=round(two_stage_ev, 4),
             staleness_hours=round(staleness_hours, 2),
             priority_score=round(priority_score, 4),
+            evidence_cutoff_at_utc=cutoff_str,
+            judgement_pot_remaining_usdc=round(market.judgement_pot_remaining_usdc, 2),
+            market_tier=market.market_tier,
+            wave=market.wave,
         )
 
     def select_and_rank(
@@ -176,7 +211,7 @@ class MarketSelector:
         as_of_utc: datetime,
         only_eligible: bool = True,
     ) -> list[MarketRankEntry]:
-        """Filter and rank markets in descending order of sweet-spot tier and priority score."""
+        """Filter and rank markets in descending order of eligibility, sweet-spot tier, and priority score."""
         evaluated = [self.evaluate_market(m, as_of_utc=as_of_utc) for m in markets]
         if only_eligible:
             evaluated = [entry for entry in evaluated if entry.eligible]
